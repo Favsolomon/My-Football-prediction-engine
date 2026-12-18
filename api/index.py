@@ -28,7 +28,7 @@ class _VercelPathRestoreMiddleware:
                         filtered.append((k, v))
 
                 scope = dict(scope)
-                if restored and restored.startswith("/api/"):
+                if restored and restored.startswith("/"):
                     scope["path"] = restored
                     scope["raw_path"] = restored.encode("utf-8")
                 scope["query_string"] = urlencode(filtered).encode("latin-1")
