@@ -188,9 +188,7 @@ def get_daily_candidates(season, min_edge=0.03):
     def process_league(league_name):
         league_candidates = []
         try:
-            # Use a specific season for UCL if needed
-            season_to_fetch = season if int(season) < 2026 or league_name != "Champions League" else "2025"
-            _, data = DataService.preload_competition_context(league_name, season_to_fetch)
+            _, data = DataService.preload_competition_context(league_name, season)
             upcoming = data.get("upcoming", pd.DataFrame())
             df = data.get("df")
             is_ucl = league_name == "Champions League"

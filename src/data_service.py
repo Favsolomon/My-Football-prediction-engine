@@ -9,102 +9,67 @@ import concurrent.futures
 from datetime import datetime, timedelta
 from .config import ODDS_API_KEY, LEAGUES_UNDERSTAT, LEAGUES_ODDS_API
 
-# Shared session for connection pooling across parallel ESPN requests
-_ESPN_SESSION = requests.Session()
-_ESPN_SESSION.mount("https://", HTTPAdapter(pool_connections=64, pool_maxsize=64))
+# Shared session for connection pooling
+_HTTP_SESSION = requests.Session()
+_HTTP_SESSION.mount("https://", HTTPAdapter(pool_connections=32, pool_maxsize=32))
 _MATCH_COLS = ['Home', 'Away', 'xG', 'xG.1', 'Score', 'DateTime']
 
-# ESPN league codes (replaces understatapi which is now blocked by Understat)
-ESPN_LEAGUE_CODES = {
-    "EPL":        "eng.1",
-    "La_Liga":    "esp.1",
-    "Serie_A":    "ita.1",
-    "Bundesliga": "ger.1",
-    "Ligue_1":    "fra.1",
-    "RFPL":       "rus.1",
+# FixtureDownload JSON feed slugs (1 single HTTP request per full season!)
+FIXTUREDOWNLOAD_SLUGS = {
+    "UCL":        "champions-league",
+    "EPL":        "epl",
+    "La_Liga":    "la-liga",
+    "Serie_A":    "serie-a",
+    "Bundesliga": "bundesliga",
+    "Ligue_1":    "ligue-1",
 }
+
+THESPORTSDB_API_KEY = "123"
+RFPL_LEAGUE_ID = "4355"
 
 class DataService:
 
     @staticmethod
-    def _fetch_espn_scoreboard_dates(espn_code, dates_to_query, max_workers=40):
-        """Fetches ESPN scoreboard events across a list of YYYYMMDD dates using connection pooling."""
-        def fetch_date(date_str):
-            try:
-                url = (
-                    f"https://site.api.espn.com/apis/site/v2/sports/soccer"
-                    f"/{espn_code}/scoreboard?dates={date_str}"
-                )
-                r = _ESPN_SESSION.get(url, timeout=8)
-                if r.status_code == 200:
-                    return r.json().get('events', [])
-            except Exception:
-                pass
-            return []
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            day_results = list(executor.map(fetch_date, dates_to_query))
-
-        seen_ids = set()
+    def _parse_fixturedownload_events(events):
+        """Parses FixtureDownload JSON feed items into standard DataFrame + sorted team list."""
         processed_data = []
         teams = set()
 
-        for events in day_results:
-            for e in events:
-                event_id = e.get('id')
-                if event_id in seen_ids:
+        for e in events:
+            try:
+                home_raw = e.get('HomeTeam')
+                away_raw = e.get('AwayTeam')
+                date_utc = e.get('DateUtc')
+                if not home_raw or not away_raw or not date_utc:
                     continue
-                seen_ids.add(event_id)
 
-                try:
-                    comp = e['competitions'][0]
-                    is_result = comp.get('status', {}).get('type', {}).get('completed', False)
+                home_team = DataService.normalize_team_name(home_raw)
+                away_team = DataService.normalize_team_name(away_raw)
+                teams.add(home_team)
+                teams.add(away_team)
 
-                    home_team = away_team = None
-                    home_score = away_score = None
+                # "2026-12-19 12:30:00Z" -> "2026-12-19 12:30"
+                date_iso = date_utc.replace('T', ' ').replace('Z', '')[:16]
+                h_score = e.get('HomeTeamScore')
+                a_score = e.get('AwayTeamScore')
 
-                    for c in comp.get('competitors', []):
-                        name = DataService.normalize_team_name(c['team']['displayName'])
-                        score = c.get('score')
-                        score_val = None
-                        if isinstance(score, dict):
-                            score_val = score.get('value')
-                        elif score is not None:
-                            try:
-                                score_val = float(score)
-                            except (TypeError, ValueError):
-                                pass
-
-                        if c['homeAway'] == 'home':
-                            home_team, home_score = name, score_val
-                        else:
-                            away_team, away_score = name, score_val
-
-                    if not home_team or not away_team:
-                        continue
-
-                    teams.add(home_team)
-                    teams.add(away_team)
-                    date_iso = e['date'].replace('T', ' ').replace('Z', '')
-
-                    if is_result and home_score is not None and away_score is not None:
-                        row = {
-                            'Home': home_team, 'Away': away_team,
-                            'xG': float(home_score), 'xG.1': float(away_score),
-                            'Score': f"{int(home_score)}-{int(away_score)}",
-                            'DateTime': date_iso
-                        }
-                    else:
-                        row = {
-                            'Home': home_team, 'Away': away_team,
-                            'xG': np.nan, 'xG.1': np.nan,
-                            'Score': None, 'DateTime': date_iso
-                        }
-                    processed_data.append(row)
-
-                except Exception as row_err:
-                    print(f"[DataService] Skipping malformed event: {row_err}")
-                    continue
+                if h_score is not None and a_score is not None:
+                    row = {
+                        'Home': home_team, 'Away': away_team,
+                        'xG': float(h_score), 'xG.1': float(a_score),
+                        'Score': f"{int(h_score)}-{int(a_score)}",
+                        'DateTime': date_iso
+                    }
+                else:
+                    row = {
+                        'Home': home_team, 'Away': away_team,
+                        'xG': np.nan, 'xG.1': np.nan,
+                        'Score': None, 'DateTime': date_iso
+                    }
+                processed_data.append(row)
+            except Exception as row_err:
+                print(f"[DataService] Skipping malformed event: {row_err}")
+                continue
 
         if not processed_data:
             return pd.DataFrame(columns=_MATCH_COLS), []
@@ -116,33 +81,96 @@ class DataService:
         return df, sorted(list(teams))
 
     @staticmethod
-    @ttl_cache(ttl=3600)
+    def _fetch_thesportsdb_rfpl(season="2026"):
+        """Fetches Russian Premier League matches from TheSportsDB free API."""
+        season_str = f"{int(season)}-{int(season) + 1}"
+        urls = [
+            f"https://www.thesportsdb.com/api/v1/json/{THESPORTSDB_API_KEY}/eventsseason.php?id={RFPL_LEAGUE_ID}&s={season_str}",
+            f"https://www.thesportsdb.com/api/v1/json/{THESPORTSDB_API_KEY}/eventsnextleague.php?id={RFPL_LEAGUE_ID}",
+            f"https://www.thesportsdb.com/api/v1/json/{THESPORTSDB_API_KEY}/eventspastleague.php?id={RFPL_LEAGUE_ID}",
+        ]
+        seen_ids = set()
+        processed_data = []
+        teams = set()
+
+        for url in urls:
+            try:
+                r = _HTTP_SESSION.get(url, timeout=8)
+                if r.status_code != 200:
+                    continue
+                for e in (r.json().get('events') or []):
+                    eid = e.get('idEvent')
+                    if eid in seen_ids:
+                        continue
+                    seen_ids.add(eid)
+
+                    home_raw = e.get('strHomeTeam')
+                    away_raw = e.get('strAwayTeam')
+                    date_ev = e.get('dateEvent')
+                    time_ev = (e.get('strTime') or '00:00:00')[:5]
+                    if not home_raw or not away_raw or not date_ev:
+                        continue
+
+                    home_team = DataService.normalize_team_name(home_raw)
+                    away_team = DataService.normalize_team_name(away_raw)
+                    teams.add(home_team)
+                    teams.add(away_team)
+                    date_iso = f"{date_ev} {time_ev}"
+
+                    h_score = e.get('intHomeScore')
+                    a_score = e.get('intAwayScore')
+                    if h_score is not None and a_score is not None and str(h_score) != '' and str(a_score) != '':
+                        row = {
+                            'Home': home_team, 'Away': away_team,
+                            'xG': float(h_score), 'xG.1': float(a_score),
+                            'Score': f"{int(float(h_score))}-{int(float(a_score))}",
+                            'DateTime': date_iso
+                        }
+                    else:
+                        row = {
+                            'Home': home_team, 'Away': away_team,
+                            'xG': np.nan, 'xG.1': np.nan,
+                            'Score': None, 'DateTime': date_iso
+                        }
+                    processed_data.append(row)
+            except Exception:
+                continue
+
+        if not processed_data:
+            return pd.DataFrame(columns=_MATCH_COLS), []
+
+        df = pd.DataFrame(processed_data)
+        df['xG']   = pd.to_numeric(df['xG'],   errors='coerce')
+        df['xG.1'] = pd.to_numeric(df['xG.1'], errors='coerce')
+        df = df.sort_values('DateTime').reset_index(drop=True)
+        return df, sorted(list(teams))
+
+    @staticmethod
+    @ttl_cache(ttl=1800)
     def fetch_league_data(league_code, season="2026", past_days=120, future_days=30):
-        """Fetches league data from the ESPN API using a rolling day-by-day window.
-        Goals scored are used as a proxy for xG (same column names, compatible with engine).
-        Understatapi was replaced because understat.com now blocks Python scrapers."""
-        if league_code == "UCL":
+        """Fetches full-season league data in a single HTTP request from FixtureDownload (or TheSportsDB for RFPL).
+        Goals scored are used as a proxy for xG (same column names, compatible with engine)."""
+        if league_code == "RFPL":
+            return DataService._fetch_thesportsdb_rfpl(season)
+
+        slug = FIXTUREDOWNLOAD_SLUGS.get(league_code)
+        if not slug:
+            print(f"[DataService] No feed slug for league_code='{league_code}'")
             return pd.DataFrame(columns=_MATCH_COLS), []
 
-        espn_code = ESPN_LEAGUE_CODES.get(league_code)
-        if not espn_code:
-            print(f"[DataService] No ESPN code for league_code='{league_code}'")
-            return pd.DataFrame(columns=_MATCH_COLS), []
+        url = f"https://fixturedownload.com/feed/json/{slug}-{season}"
+        try:
+            r = _HTTP_SESSION.get(url, timeout=10)
+            if r.status_code == 200:
+                df, teams = DataService._parse_fixturedownload_events(r.json())
+                if df.empty:
+                    print(f"[DataService] WARNING: No events found for {league_code} ({season})")
+                return df, teams
+            print(f"[DataService] Feed HTTP {r.status_code} for {url}")
+        except Exception as e:
+            print(f"[DataService] Feed error for {league_code}: {e}")
 
-        today = datetime.now()
-        start = today - timedelta(days=past_days)
-        end   = today + timedelta(days=future_days)
-
-        dates_to_query = []
-        cur = start
-        while cur <= end:
-            dates_to_query.append(cur.strftime('%Y%m%d'))
-            cur += timedelta(days=1)
-
-        df, teams = DataService._fetch_espn_scoreboard_dates(espn_code, dates_to_query)
-        if df.empty:
-            print(f"[DataService] WARNING: No events found for {league_code}")
-        return df, teams
+        return pd.DataFrame(columns=_MATCH_COLS), []
 
     @staticmethod
     def normalize_team_name(name):
@@ -159,39 +187,43 @@ class DataService:
             "Leicester City": "Leicester", "Leicester": "Leicester",
             "Aston Villa": "Aston Villa", "Villa": "Aston Villa",
             "Nottingham Forest": "Nottingham Forest", "Forest": "Nottingham Forest",
+            "Nott'm Forest": "Nottingham Forest",
             "Tottenham Hotspur": "Tottenham", "Tottenham": "Tottenham", "Spurs": "Tottenham",
             "Coventry City": "Coventry",
+            "Bournemouth": "AFC Bournemouth",
+            "Leeds": "Leeds United",
+            "Hull": "Hull City",
+            "Ipswich": "Ipswich Town",
             # Spanish
             "Atletico Madrid": "Atletico Madrid", "Atleti": "Atletico Madrid",
             "Real Madrid": "Real Madrid",
             # German
             "Bayern Munich": "Bayern Munich", "Bayern": "Bayern Munich",
+            "Bayern München": "Bayern Munich",
             "Borussia Dortmund": "Borussia Dortmund", "Dortmund": "Borussia Dortmund",
             "Bayer Leverkusen": "Bayer Leverkusen", "Bayer": "Bayer Leverkusen",
             # Italian
             "AC Milan": "Milan", "Inter Milan": "Inter", "Inter": "Inter",
             # French
             "Paris Saint-Germain": "Paris Saint Germain",
+            "Paris SG": "Paris Saint Germain",
             "PSG": "Paris Saint Germain",
             "Lille": "Lille", "Monaco": "Monaco",
             # Russian
             "Zenit St. Petersburg": "Zenit St. Petersburg",
             "St Petersburg": "Zenit St. Petersburg",
             "Krasnodar": "Krasnodar", "CSKA Moscow": "CSKA Moscow", "CSKA": "CSKA Moscow",
-            # UCL generic
-            "Man City": "Manchester City",
         }
         return mapping.get(name, name)
 
     @staticmethod
     @ttl_cache(ttl=1800)
-    def fetch_free_ucl_fixtures(future_days=60):
-        """Fetches upcoming UCL fixtures from the ESPN JSON API (day-by-day, since range queries return 400)."""
-        today = datetime.now()
-        dates_to_query = [(today + timedelta(days=i)).strftime('%Y%m%d') for i in range(future_days + 1)]
-        df, _ = DataService._fetch_espn_scoreboard_dates("uefa.champions", dates_to_query, max_workers=30)
+    def fetch_free_ucl_fixtures(season="2026"):
+        """Fetches upcoming UCL fixtures in a single request from FixtureDownload."""
+        df, _ = DataService.fetch_league_data("UCL", season)
         if not df.empty:
-            upcoming = df[df['xG'].isna()].drop_duplicates(subset=['Home', 'Away']).copy()
+            now_str = datetime.utcnow().strftime('%Y-%m-%d %H:%M')
+            upcoming = df[df['xG'].isna() & (df['DateTime'] >= now_str)].drop_duplicates(subset=['Home', 'Away']).copy()
             if not upcoming.empty:
                 return upcoming, "OK"
         return pd.DataFrame(columns=_MATCH_COLS), "NO_UPCOMING_MATCHES"
@@ -202,8 +234,8 @@ class DataService:
         """Fetches team badge URL from TheSportsDB with strict timeout."""
         try:
             search_name = team_name.replace(" ", "%20")
-            url = f"https://www.thesportsdb.com/api/v1/json/3/searchteams.php?t={search_name}"
-            r = requests.get(url, timeout=1.5)
+            url = f"https://www.thesportsdb.com/api/v1/json/{THESPORTSDB_API_KEY}/searchteams.php?t={search_name}"
+            r = _HTTP_SESSION.get(url, timeout=1.5)
             data = r.json()
             if data and data.get('teams'):
                 return data['teams'][0]['strBadge']
@@ -324,11 +356,9 @@ class DataService:
 
         if is_ucl:
             df = DataService.parallel_ucl_fetch(season) if include_history else pd.DataFrame(columns=_MATCH_COLS)
-            upcoming, status = DataService.fetch_free_ucl_fixtures()
+            upcoming, status = DataService.fetch_free_ucl_fixtures(season)
         else:
-            # Skip 120-day history when only listing upcoming fixtures (fast path for serverless timeouts)
-            past_days = 120 if include_history else 0
-            df, _ = DataService.fetch_league_data(league_code, season, past_days=past_days, future_days=30)
+            df, _ = DataService.fetch_league_data(league_code, season)
 
             # Upcoming = rows where xG is NaN (not yet played)
             if not df.empty and 'xG' in df.columns:
