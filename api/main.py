@@ -67,7 +67,7 @@ async def get_all_fixtures(season: str = "2026"):
 
     def fetch_league(name):
         try:
-            _, data = DataService.preload_competition_context(name, season)
+            _, data = DataService.preload_competition_context(name, season, include_history=False)
             upcoming = data.get("upcoming", pd.DataFrame())
             if not upcoming.empty:
                 fixtures = upcoming.replace({np.nan: None}).to_dict(orient="records")
@@ -117,7 +117,7 @@ async def get_fixtures(league_name: str, season: str = "2026"):
     
     try:
         # Utilizing the optimized preload logic
-        _, data = DataService.preload_competition_context(league_name, season)
+        _, data = DataService.preload_competition_context(league_name, season, include_history=False)
         upcoming = data.get("upcoming", pd.DataFrame())
         
         if upcoming.empty:

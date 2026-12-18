@@ -3,10 +3,16 @@
 import pandas as pd
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 from cachetools.func import ttl_cache
 import concurrent.futures
 from datetime import datetime, timedelta
 from .config import ODDS_API_KEY, LEAGUES_UNDERSTAT, LEAGUES_ODDS_API
+
+# Shared session for connection pooling across parallel ESPN requests
+_ESPN_SESSION = requests.Session()
+_ESPN_SESSION.mount("https://", HTTPAdapter(pool_connections=64, pool_maxsize=64))
+_MATCH_COLS = ['Home', 'Away', 'xG', 'xG.1', 'Score', 'DateTime']
 
 # ESPN league codes (replaces understatapi which is now blocked by Understat)
 ESPN_LEAGUE_CODES = {
@@ -21,47 +27,22 @@ ESPN_LEAGUE_CODES = {
 class DataService:
 
     @staticmethod
-    @ttl_cache(ttl=3600)
-    def fetch_league_data(league_code, season="2026"):
-        """Fetches league data from the ESPN API using a rolling day-by-day window.
-        Goals scored are used as a proxy for xG (same column names, compatible with engine).
-        Understatapi was replaced because understat.com now blocks Python scrapers."""
-        cols = ['Home', 'Away', 'xG', 'xG.1', 'Score', 'DateTime']
-
-        if league_code == "UCL":
-            return pd.DataFrame(columns=cols), []
-
-        espn_code = ESPN_LEAGUE_CODES.get(league_code)
-        if not espn_code:
-            print(f"[DataService] No ESPN code for league_code='{league_code}'")
-            return pd.DataFrame(columns=cols), []
-
-        # Rolling window: 120 past days of results + 30 future days of fixtures
-        today = datetime.now()
-        start = today - timedelta(days=120)
-        end   = today + timedelta(days=30)
-
-        dates_to_query = []
-        cur = start
-        while cur <= end:
-            dates_to_query.append(cur.strftime('%Y%m%d'))
-            cur += timedelta(days=1)
-
+    def _fetch_espn_scoreboard_dates(espn_code, dates_to_query, max_workers=40):
+        """Fetches ESPN scoreboard events across a list of YYYYMMDD dates using connection pooling."""
         def fetch_date(date_str):
             try:
                 url = (
                     f"https://site.api.espn.com/apis/site/v2/sports/soccer"
                     f"/{espn_code}/scoreboard?dates={date_str}"
                 )
-                r = requests.get(url, timeout=8)
+                r = _ESPN_SESSION.get(url, timeout=8)
                 if r.status_code == 200:
                     return r.json().get('events', [])
             except Exception:
                 pass
             return []
 
-        # Parallel fetch — 30 concurrent workers
-        with concurrent.futures.ThreadPoolExecutor(max_workers=30) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             day_results = list(executor.map(fetch_date, dates_to_query))
 
         seen_ids = set()
@@ -126,14 +107,42 @@ class DataService:
                     continue
 
         if not processed_data:
-            print(f"[DataService] WARNING: No events found for {league_code}")
-            return pd.DataFrame(columns=cols), []
+            return pd.DataFrame(columns=_MATCH_COLS), []
 
         df = pd.DataFrame(processed_data)
         df['xG']   = pd.to_numeric(df['xG'],   errors='coerce')
         df['xG.1'] = pd.to_numeric(df['xG.1'], errors='coerce')
         df = df.sort_values('DateTime').reset_index(drop=True)
         return df, sorted(list(teams))
+
+    @staticmethod
+    @ttl_cache(ttl=3600)
+    def fetch_league_data(league_code, season="2026", past_days=120, future_days=30):
+        """Fetches league data from the ESPN API using a rolling day-by-day window.
+        Goals scored are used as a proxy for xG (same column names, compatible with engine).
+        Understatapi was replaced because understat.com now blocks Python scrapers."""
+        if league_code == "UCL":
+            return pd.DataFrame(columns=_MATCH_COLS), []
+
+        espn_code = ESPN_LEAGUE_CODES.get(league_code)
+        if not espn_code:
+            print(f"[DataService] No ESPN code for league_code='{league_code}'")
+            return pd.DataFrame(columns=_MATCH_COLS), []
+
+        today = datetime.now()
+        start = today - timedelta(days=past_days)
+        end   = today + timedelta(days=future_days)
+
+        dates_to_query = []
+        cur = start
+        while cur <= end:
+            dates_to_query.append(cur.strftime('%Y%m%d'))
+            cur += timedelta(days=1)
+
+        df, teams = DataService._fetch_espn_scoreboard_dates(espn_code, dates_to_query)
+        if df.empty:
+            print(f"[DataService] WARNING: No events found for {league_code}")
+        return df, teams
 
     @staticmethod
     def normalize_team_name(name):
@@ -175,50 +184,17 @@ class DataService:
         return mapping.get(name, name)
 
     @staticmethod
-    def fetch_free_ucl_fixtures():
-        """Scrapes upcoming UCL fixtures from the ESPN JSON API (60-day lookahead)."""
-        today  = datetime.now()
-        future = today + timedelta(days=60)
-        start_date = today.strftime('%Y%m%d')
-        end_date   = future.strftime('%Y%m%d')
-
-        url = (
-            f"https://site.api.espn.com/apis/site/v2/sports/soccer"
-            f"/uefa.champions/scoreboard?dates={start_date}-{end_date}"
-        )
-
-        all_fixtures = []
-        try:
-            r = requests.get(url, timeout=10)
-            if r.status_code == 200:
-                for e in r.json().get('events', []):
-                    try:
-                        date_str = e['date'].replace('T', ' ').replace('Z', '')
-                        competitors = e['competitions'][0]['competitors']
-                        home_team = away_team = None
-                        for c in competitors:
-                            if c['homeAway'] == 'home':
-                                home_team = c['team']['displayName']
-                            else:
-                                away_team = c['team']['displayName']
-                        if home_team and away_team:
-                            h_norm = DataService.normalize_team_name(home_team)
-                            a_norm = DataService.normalize_team_name(away_team)
-                            all_fixtures.append({
-                                'Home': h_norm, 'Away': a_norm,
-                                'xG': np.nan, 'xG.1': np.nan,
-                                'Score': None, 'DateTime': date_str
-                            })
-                    except Exception:
-                        continue
-        except Exception as e:
-            print(f"[DataService] ESPN UCL Fetch Error: {e}")
-
-        df = pd.DataFrame(all_fixtures)
+    @ttl_cache(ttl=1800)
+    def fetch_free_ucl_fixtures(future_days=60):
+        """Fetches upcoming UCL fixtures from the ESPN JSON API (day-by-day, since range queries return 400)."""
+        today = datetime.now()
+        dates_to_query = [(today + timedelta(days=i)).strftime('%Y%m%d') for i in range(future_days + 1)]
+        df, _ = DataService._fetch_espn_scoreboard_dates("uefa.champions", dates_to_query, max_workers=30)
         if not df.empty:
-            df = df.drop_duplicates(subset=['Home', 'Away'])
-            return df, "OK"
-        return pd.DataFrame(), "NO_UPCOMING_MATCHES"
+            upcoming = df[df['xG'].isna()].drop_duplicates(subset=['Home', 'Away']).copy()
+            if not upcoming.empty:
+                return upcoming, "OK"
+        return pd.DataFrame(columns=_MATCH_COLS), "NO_UPCOMING_MATCHES"
 
     @staticmethod
     @ttl_cache(ttl=86400)
@@ -334,29 +310,30 @@ class DataService:
                     master_dfs.extend(res)
 
         if not master_dfs:
-            return pd.DataFrame()
+            return pd.DataFrame(columns=_MATCH_COLS)
         valid = [d for d in master_dfs if not d.empty]
-        return pd.concat(valid).sort_values('DateTime') if valid else pd.DataFrame()
+        return pd.concat(valid).sort_values('DateTime') if valid else pd.DataFrame(columns=_MATCH_COLS)
 
     @staticmethod
     @ttl_cache(ttl=1800)
-    def preload_competition_context(league_name, season="2026"):
+    def preload_competition_context(league_name, season="2026", include_history=True):
         """Background loader: fetches match data and upcoming fixtures for a league."""
         is_ucl = league_name == "Champions League"
         league_code = LEAGUES_UNDERSTAT[league_name]
         status = "OK"
 
         if is_ucl:
-            df = DataService.parallel_ucl_fetch(season)
+            df = DataService.parallel_ucl_fetch(season) if include_history else pd.DataFrame(columns=_MATCH_COLS)
             upcoming, status = DataService.fetch_free_ucl_fixtures()
         else:
-            # Single rolling-window fetch (ESPN ignores season param internally)
-            df, _ = DataService.fetch_league_data(league_code, season)
+            # Skip 120-day history when only listing upcoming fixtures (fast path for serverless timeouts)
+            past_days = 120 if include_history else 0
+            df, _ = DataService.fetch_league_data(league_code, season, past_days=past_days, future_days=30)
 
             # Upcoming = rows where xG is NaN (not yet played)
             if not df.empty and 'xG' in df.columns:
                 upcoming = df[df['xG'].isna()].copy()
             else:
-                upcoming = pd.DataFrame(columns=['Home', 'Away', 'xG', 'xG.1', 'Score', 'DateTime'])
+                upcoming = pd.DataFrame(columns=_MATCH_COLS)
 
         return league_name, {"df": df, "upcoming": upcoming, "status": status}
