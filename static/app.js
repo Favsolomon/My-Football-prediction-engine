@@ -107,13 +107,19 @@ function handleSearch(query) {
     renderFixtures({ fixtures: filtered }, true); // pass true to indicate it's a search result
 }
 
+function parseMatchDate(dtStr) {
+    if (!dtStr) return new Date(NaN);
+    const iso = dtStr.includes('T') ? dtStr : dtStr.replace(' ', 'T') + 'Z';
+    return new Date(iso);
+}
+
 function renderFixtures(data, isSearchResult = false) {
     const list = document.getElementById('fixture-list');
 
     // Filter out past fixtures
     const now = new Date();
-    const upcomingFixtures = data.fixtures.filter(f => {
-        const matchDate = new Date(f.DateTime);
+    const upcomingFixtures = (data.fixtures || []).filter(f => {
+        const matchDate = parseMatchDate(f.DateTime);
         return matchDate >= now;
     });
 
@@ -123,7 +129,7 @@ function renderFixtures(data, isSearchResult = false) {
     }
 
     list.innerHTML = upcomingFixtures.map(f => {
-        const d = new Date(f.DateTime);
+        const d = parseMatchDate(f.DateTime);
         // Format: DD/MM/YYYY HH:MM
         const day = String(d.getDate()).padStart(2, '0');
         const month = String(d.getMonth() + 1).padStart(2, '0');
